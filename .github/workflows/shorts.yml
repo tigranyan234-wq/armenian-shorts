@@ -1,0 +1,263 @@
+name: Armenian Shorts
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "preview = sample MP4; private = one private upload; public = daily batch"
+        type: choice
+        options:
+          - preview
+          - private
+          - public
+        default: preview
+  schedule:
+    - cron: '17 3 * * *' # 07:17 Armenia time
+permissions:
+  contents: read
+concurrency:
+  group: armenian-shorts
+  cancel-in-progress: false
+jobs:
+  shorts:
+    # Daily runs are opt-in. Only enable if your use is permitted by GitHub.
+    if: ${{ (github.event_name == 'workflow_dispatch' && inputs.mode != 'public') || vars.AUTO_ENABLED == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      MODE: ${{ github.event_name == 'schedule' && 'public' || inputs.mode }}
+      GEMINI_MODEL: ${{ vars.GEMINI_MODEL }}
+      YT_CHANNEL_ID: ${{ vars.YT_CHANNEL_ID }}
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
+      YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
+      YT_REFRESH_TOKEN: ${{ secrets.YT_REFRESH_TOKEN }}
+    steps:
+      - name: Install free local render tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y ffmpeg espeak-ng fonts-noto-core python3-pil
+          espeak-ng -v hy -q "Բարեւ"
+      - name: Generate Armenian Shorts
+        shell: bash
+        run: |
+          cat > /tmp/shorts.py <<'PYTHON_SCRIPT'
+          import os, json, urllib.request, urllib.parse, urllib.error, re, subprocess, tempfile, datetime, random, hashlib, sys, math, wave, textwrap
+          from pathlib import Path
+          from zoneinfo import ZoneInfo
+          from PIL import Image, ImageDraw, ImageFont
+          
+          W,H = 720,1280
+          TZ = ZoneInfo("Asia/Yerevan")
+          ROOT = Path("shorts-output")
+          ROOT.mkdir(exist_ok=True)
+          FONT = os.getenv("ARMENIAN_FONT", "/usr/share/fonts/truetype/noto/NotoSansArmenian-Bold.ttf")
+          SYMBOL_FONT = os.getenv("SYMBOL_FONT", FONT)
+          PALETTES = [
+              ((18,28,49),(72,207,190),(250,191,91)),
+              ((42,22,62),(232,124,167),(250,218,115)),
+              ((12,46,53),(134,224,124),(250,174,116)),
+              ((42,34,26),(245,154,87),(255,218,145)),
+              ((25,35,73),(145,170,255),(255,138,126)),
+          ]
+          SAMPLE = {"title":"Երբ սուրճը խոսում է", "kind":"joke","scenes":[
+          "Մի օր սուրճի բաժակը որոշեց հանգստանալ։",
+          "Նա ասաց՝ այսօր ոչ մեկին չեմ արթնացնելու։",
+          "Մարդը նայեց բաժակին ու ասաց՝ ես էլ չեմ աշխատելու։",
+          "Այդպես երկուսն էլ ուշացան աշխատանքից։"
+          ]}
+          def call_json(url, body=None, headers=None, params=None):
+              if params: url += "?" + urllib.parse.urlencode(params)
+              if isinstance(body, dict):
+                  body=json.dumps(body, ensure_ascii=False).encode()
+                  headers={"Content-Type":"application/json", **(headers or {})}
+              req=urllib.request.Request(url,data=body,headers=headers or {})
+              try:
+                  with urllib.request.urlopen(req, timeout=90) as r: return json.load(r)
+              except urllib.error.HTTPError as e:
+                  # Do not echo request URL, credentials, or raw responses into public logs.
+                  raise RuntimeError(f"API HTTP {e.code} ({urllib.parse.urlparse(url).hostname})") from None
+          def required(name):
+              v=os.getenv(name,"").strip()
+              if not v: raise RuntimeError("Missing GitHub secret: "+name)
+              return v
+          def ai_items(n, seed, recent):
+              key=required("GEMINI_API_KEY")
+              model=os.getenv("GEMINI_MODEL","").strip() or "gemini-3.1-flash-lite"
+              if not re.fullmatch(r"[A-Za-z0-9._-]+", model): raise RuntimeError("Invalid GEMINI_MODEL")
+              prompt=f"""Write {n} genuinely distinct, original short Armenian entertainment scripts for adult general audiences.
+          Theme: witty everyday absurdities, short fictional stories, and clever riddles. Use fluent Eastern Armenian only, no English, no emojis, no celebrities or copyrighted characters, no factual claims, no politics, no shocking content, no insults. No misleading hooks or calls to subscribe. Give each story a real satisfying punchline or answer.
+          Each item: short unique title (max 55 characters), kind one of joke/story/riddle, scenes exactly 4 separate spoken sentences, each 6-13 words and at most 105 characters. Opening, development, surprise, payoff. Do not repeat themes or titles, particularly these recent titles: {json.dumps(recent,ensure_ascii=False)}. Creative seed: {seed}.
+          Return only a JSON object {{"items":[{{"title":"...","kind":"joke","scenes":["...","...","...","..."]}}]}}."""
+              response=call_json("https://generativelanguage.googleapis.com/v1beta/models/"+model+":generateContent",
+                  {"contents":[{"parts":[{"text":prompt}]}],"generationConfig":{"responseMimeType":"application/json","temperature":0.9,"maxOutputTokens":4096}},
+                  {"x-goog-api-key":key})
+              parts=response["candidates"][0]["content"]["parts"]
+              items=json.loads("".join(p.get("text","") for p in parts if not p.get("thought")))["items"]
+              if not isinstance(items,list) or len(items)!=n: raise RuntimeError("AI returned wrong item count")
+              seen=set(recent)
+              for item in items:
+                  title=item.get("title","")
+                  scenes=item.get("scenes",[])
+                  if not isinstance(title,str) or not (3<=len(title)<=70) or not re.search("[Ա-Ֆա-ֆ]",title) or title in seen or item.get("kind") not in {"joke","story","riddle"} or not isinstance(scenes,list) or len(scenes)!=4:
+                      raise RuntimeError("Unexpected or repeated AI script")
+                  if any(not isinstance(s,str) or not 10<=len(s)<=120 or not re.search("[Ա-Ֆա-ֆ]",s) or re.search("[A-Za-z]",s) for s in scenes):
+                      raise RuntimeError("AI scene invalid; skipping publication")
+                  seen.add(title)
+              return items
+          def run(args):
+              subprocess.run([str(x) for x in args],check=True,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
+          def wrap(draw, text, font, maxw):
+              lines=[]; line=""
+              for word in text.split():
+                  candidate=(line+" "+word).strip()
+                  if draw.textlength(candidate,font=font)>maxw and line:
+                      lines.append(line); line=word
+                  else: line=candidate
+              if line: lines.append(line)
+              return lines
+          def centered(draw, text, y, size, color, maxw, maxlines=4):
+              while size>=26:
+                  font=ImageFont.truetype(FONT,size)
+                  lines=wrap(draw,text,font,maxw)
+                  if len(lines)<=maxlines and all(draw.textlength(s,font=font)<=maxw for s in lines): break
+                  size-=2
+              for i,line in enumerate(lines):
+                  draw.text((W/2,y+i*(size+14)), line, font=font, fill=color, anchor="mt")
+          def art(path, item, scene, ordinal):
+              rng=random.Random(int(hashlib.sha256(item["title"].encode()).hexdigest()[:8],16))
+              base,a,b=rng.choice(PALETTES)
+              if ordinal%2: a,b=b,a
+              im=Image.new("RGB",(W,H),base); d=ImageDraw.Draw(im)
+              for y in range(H):
+                  f=y/H
+                  d.line((0,y,W,y),fill=tuple(int(c*(1-f*.35)) for c in base))
+              # Original simple geometric character art, not stock or copyrighted clips.
+              for i in range(24):
+                  x=rng.randint(20,700); y=rng.randint(175,690); r=rng.randint(3,10)
+                  d.ellipse((x-r,y-r,x+r,y+r),fill=tuple(int(c*.55) for c in a))
+              d.rounded_rectangle((48,80,672,220),radius=35,fill=(12,17,27))
+              centered(d,item["title"],101,41,(255,255,255),550,2)
+              cx=360; cy=482
+              if item["kind"]=="riddle":
+                  d.ellipse((cx-150,cy-150,cx+150,cy+150),fill=a)
+                  d.text((cx,cy-12),"?",font=ImageFont.truetype(SYMBOL_FONT,200),anchor="mm",fill=base)
+                  d.arc((cx-190,cy-190,cx+190,cy+190),start=ordinal*50,end=ordinal*50+250,fill=b,width=12)
+              else:
+                  for j,(x,c) in enumerate([(245,a),(475,b)]):
+                      yy=cy+(j*35)+(ordinal%2)*14
+                      d.rounded_rectangle((x-90,yy-116,x+90,yy+116),radius=66,fill=c)
+                      for eye in (-32,32):
+                          d.ellipse((x+eye-10,yy-39,x+eye+10,yy-15),fill=base)
+                      if ordinal==3:
+                          d.arc((x-33,yy-12,x+33,yy+45),0,180,fill=base,width=8)
+                      else:
+                          d.rounded_rectangle((x-22,yy+15,x+22,yy+25),radius=5,fill=base)
+                      d.line((x-70,yy+85,x-124,yy+120),fill=c,width=16)
+                      d.line((x+70,yy+85,x+124,yy+100),fill=c,width=16)
+              d.rounded_rectangle((43,720,677,1080),radius=40,fill=(13,18,30))
+              d.rounded_rectangle((75,749,145,759),radius=5,fill=a)
+              centered(d,scene,785,46,(255,255,255),570,5)
+              for i in range(4):
+                  d.rounded_rectangle((115+i*125,1152,224+i*125,1165),radius=6,fill=a if i<=ordinal else (75,85,99))
+              im.save(path)
+          def render(item, output, test_audio=False):
+              with tempfile.TemporaryDirectory() as tmp:
+                  p=Path(tmp); segments=[]
+                  for i,scene in enumerate(item["scenes"]):
+                      frame=p/f"{i}.png"; audio=p/f"{i}.wav"; segment=p/f"{i}.mp4"
+                      art(frame,item,scene,i)
+                      if test_audio:
+                          run(["ffmpeg","-loglevel","error","-y","-f","lavfi","-i","sine=frequency=440:duration=3","-ar","22050",audio])
+                      else:
+                          run(["espeak-ng","-v","hy","-s","158","-p","48","-w",audio,scene])
+                      with wave.open(str(audio)) as f: duration=f.getnframes()/f.getframerate()+0.35
+                      if not 1<=duration<=18: raise RuntimeError("Unexpected voice duration")
+                      frames=math.ceil(duration*25)
+                      run(["ffmpeg","-loglevel","error","-y","-loop","1","-framerate","25","-i",frame,"-i",audio,
+                           "-vf",f"zoompan=z='min(1.035,1+on*0.0003)':x='iw/2-iw/zoom/2':y='ih/2-ih/zoom/2':d=1:s={W}x{H}:fps=25",
+                           "-af","apad","-frames:v",frames,"-t",f"{frames/25:.3f}","-c:v","libx264","-preset","veryfast","-threads","2","-crf","23","-pix_fmt","yuv420p",
+                           "-c:a","aac","-ar","44100","-ac","1","-b:a","96k",segment])
+                      segments.append(segment)
+                  listing=p/"concat.txt"; listing.write_text("".join(f"file '{s.name}'\n" for s in segments))
+                  run(["ffmpeg","-loglevel","error","-y","-f","concat","-safe","0","-i",listing,"-c","copy","-movflags","+faststart",output])
+          
+          def youtube():
+              # Upload/read-only access; refresh token never enters source or output.
+              data=urllib.parse.urlencode({"client_id":required("YT_CLIENT_ID"),"client_secret":required("YT_CLIENT_SECRET"),"refresh_token":required("YT_REFRESH_TOKEN"),"grant_type":"refresh_token"}).encode()
+              token=call_json("https://oauth2.googleapis.com/token",data,{"Content-Type":"application/x-www-form-urlencoded"})["access_token"]
+              return {"Authorization":"Bearer "+token}
+          def yt_get(headers,endpoint,params):
+              return call_json("https://www.googleapis.com/youtube/v3/"+endpoint,headers=headers,params=params)
+          def history(headers):
+              channels=yt_get(headers,"channels",{"part":"contentDetails,snippet","mine":"true"})
+              if len(channels.get("items",[]))!=1: raise RuntimeError("Select exactly one YouTube channel")
+              ch=channels["items"][0]
+              print("Connected YouTube channel:",ch["snippet"]["title"])
+              expected=os.getenv("YT_CHANNEL_ID","").strip()
+              if expected and ch["id"]!=expected: raise RuntimeError("Wrong YouTube channel")
+              playlist=ch["contentDetails"]["relatedPlaylists"]["uploads"]
+              rows=yt_get(headers,"playlistItems",{"part":"snippet","playlistId":playlist,"maxResults":50}).get("items",[])
+              return [row["snippet"] for row in rows]
+          def upload(headers,path,item,marker,mode,index,now):
+              title=item["title"]+" #Shorts"
+              description=marker+"\n"+ "Հայերեն ինքնատիպ հումորային կամ մտացածին պատմություն։\nՍցենարը և ձայնը՝ AI / սինթեզված։\n#Հայերեն #Հումոր #Shorts"
+              status={"privacyStatus":"private","selfDeclaredMadeForKids":False}
+              if mode=="public":
+                  hour=[9,12,15,18,21][index]
+                  target=now.replace(hour=hour,minute=0,second=0,microsecond=0)
+                  if target>datetime.datetime.now(TZ)+datetime.timedelta(minutes=2):
+                      status["publishAt"]=target.astimezone(datetime.timezone.utc).isoformat()
+                  else: status["privacyStatus"]="public"
+              metadata={"snippet":{"title":title,"description":description,"categoryId":"23","defaultLanguage":"hy","defaultAudioLanguage":"hy"},"status":status}
+              # Resumable upload, no blind retry after potentially successful transfer.
+              size=path.stat().st_size
+              url="https://www.googleapis.com/upload/youtube/v3/videos?"+urllib.parse.urlencode({"uploadType":"resumable","part":"snippet,status"})
+              req=urllib.request.Request(url,data=json.dumps(metadata,ensure_ascii=False).encode(),headers={**headers,"Content-Type":"application/json; charset=UTF-8","X-Upload-Content-Type":"video/mp4","X-Upload-Content-Length":str(size)},method="POST")
+              try:
+                  with urllib.request.urlopen(req,timeout=90) as r: location=r.headers["Location"]
+                  req=urllib.request.Request(location,data=path.read_bytes(),headers={**headers,"Content-Type":"video/mp4","Content-Length":str(size)},method="PUT")
+                  with urllib.request.urlopen(req,timeout=180) as r: result=json.load(r)
+              except urllib.error.HTTPError as e: raise RuntimeError(f"YouTube upload HTTP {e.code}") from None
+              except (urllib.error.URLError,TimeoutError): raise RuntimeError("Upload outcome uncertain. Check YouTube Studio before rerunning.") from None
+              if not result.get("id"): raise RuntimeError("Upload outcome uncertain; check Studio")
+              print("Uploaded:",result["id"],"status:",status["privacyStatus"],status.get("publishAt",""))
+          def main():
+              mode=os.getenv("MODE","preview")
+              now=datetime.datetime.now(TZ)
+              day=now.date().isoformat()
+              if mode=="preview":
+                  render(SAMPLE,ROOT/"preview.mp4")
+                  return
+              if mode not in {"private","public"}: raise RuntimeError("Invalid mode")
+              headers=youtube(); rows=history(headers)
+              markers={x["description"].split("\n",1)[0] for x in rows}
+              indices=[0] if mode=="private" else list(range(5))
+              prefix="HYTEST" if mode=="private" else "HYSHORT"
+              if mode=="private": day=os.getenv("GITHUB_RUN_ID",day)
+              missing=[i for i in indices if f"{prefix}-{day}-{i+1}" not in markers]
+              if not missing: print("Already uploaded today"); return
+              recent=[x["title"].removesuffix(" #Shorts") for x in rows if x.get("title")]
+              items=ai_items(len(missing),day,recent)
+              for i,item in zip(missing,items):
+                  file=ROOT/f"short-{i+1}.mp4"
+                  render(item,file)
+                  upload(headers,file,item,f"{prefix}-{day}-{i+1}",mode,i,now)
+                  file.unlink()
+          if __name__=="__main__":
+              try: main()
+              except subprocess.CalledProcessError as e:
+                  print("Video/voice tool failed:",e.stderr.decode(errors="replace")[-500:],file=sys.stderr)
+                  sys.exit(1)
+              except Exception as e:
+                  # Suppress tracebacks potentially containing signed upload URLs.
+                  print("Stopped:",str(e) if isinstance(e,RuntimeError) else type(e).__name__,file=sys.stderr)
+                  sys.exit(1)
+          PYTHON_SCRIPT
+          /usr/bin/python3 /tmp/shorts.py
+      - name: Downloadable preview
+        if: ${{ inputs.mode == 'preview' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: armenian-preview
+          path: shorts-output/preview.mp4
+          retention-days: 1
